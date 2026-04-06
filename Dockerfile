@@ -1,9 +1,5 @@
 FROM n8nio/n8n:latest
 
-USER root
-RUN apk add --no-cache curl
-USER node
-
 ENV N8N_PORT=5678
 ENV N8N_PROTOCOL=https
 ENV EXECUTIONS_DATA_PRUNE=true
