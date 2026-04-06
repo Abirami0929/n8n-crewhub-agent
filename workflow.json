@@ -1,0 +1,201 @@
+{
+  "name": "n8n OpenRouter CrewHub Agent",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "crewhub",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "node-1-webhook",
+      "name": "CrewHub Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [200, 300],
+      "notes": "Receives ALL requests from CrewHub A2A protocol. Path: /webhook/crewhub"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ── STEP 1: Parse CrewHub A2A request ──────────────────\n// CrewHub sends JSON-RPC 2.0 format:\n// { jsonrpc, id, method, params: { skill_id, messages: [{role, parts: [{content}]}] } }\n\nconst body = $input.first().json.body || $input.first().json;\n\n// Extract request ID (needed for A2A response)\nconst requestId = body?.id || null;\n\n// Extract skill (which skill user selected on CrewHub)\nconst skillId = body?.params?.skill_id || 'chat';\n\n// Extract message from A2A format\nlet message = '';\n\n// Primary path: params → messages → parts → content\ntry {\n  const messages = body?.params?.messages || [];\n  for (const msg of messages) {\n    if (msg?.role === 'user') {\n      const parts = msg?.parts || [];\n      for (const part of parts) {\n        const text = part?.content || part?.text || '';\n        if (text) { message = text.trim(); break; }\n      }\n    }\n    if (message) break;\n  }\n} catch(e) {}\n\n// Fallback paths\nif (!message) message = body?.params?.input || body?.input || body?.text || body?.query || body?.message || '';\n\nmessage = String(message).trim();\n\n// Build system prompt based on skill\nconst systemPrompts = {\n  'chat':     'You are a helpful AI assistant. Answer clearly and concisely.',\n  'research': 'You are a Senior Research Analyst. Provide: Overview (2 sentences), Key Facts (4 bullets), Current Trends (3 points), Statistics (2 numbers). Max 250 words.',\n  'explain':  'You are a teacher. Explain the topic in very simple terms that a beginner can understand. Use examples.',\n  'code':     'You are an expert programmer. Help with coding questions. Provide clean, working code with brief explanation.',\n  'analyse':  'You are a Business Analyst. Analyse the topic and provide insights, pros and cons, and recommendations.'\n};\nconst systemPrompt = systemPrompts[skillId] || systemPrompts['chat'];\n\nreturn [{\n  json: {\n    request_id: requestId,\n    skill_id:   skillId,\n    message:    message,\n    system:     systemPrompt,\n    has_message: message.length > 0,\n    timestamp:  new Date().toISOString()\n  }\n}];"
+      },
+      "id": "node-2-extract",
+      "name": "Extract Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 300],
+      "notes": "Parses A2A format. Extracts message + skill_id. Builds system prompt."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false
+          },
+          "conditions": [
+            {
+              "id": "has-message-check",
+              "leftValue": "={{ $json.has_message }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-3-if",
+      "name": "Has Message?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [640, 300],
+      "notes": "True = has message, go to OpenRouter. False = send help message."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.OPENROUTER_API_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "HTTP-Referer",
+              "value": "https://n8n-crewhub-agent.railway.app"
+            },
+            {
+              "name": "X-Title",
+              "value": "n8n CrewHub Agent"
+            }
+          ]
+        },
+        "sendBody": true,
+        "bodyType": "json",
+        "jsonBody": "={\n  \"model\": \"meta-llama/llama-3.1-8b-instruct:free\",\n  \"messages\": [\n    {\n      \"role\": \"system\",\n      \"content\": \"{{ $('Extract Message').first().json.system }}\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"{{ $('Extract Message').first().json.message }}\"\n    }\n  ],\n  \"max_tokens\": 600,\n  \"temperature\": 0.7\n}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "node-4-openrouter",
+      "name": "Call OpenRouter",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [860, 200],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "notes": "Calls OpenRouter free Llama model. Retries 3 times on failure."
+    },
+    {
+      "parameters": {
+        "jsCode": "// ── STEP 2: Build A2A response from OpenRouter result ──\nconst openRouterResp = $input.first().json;\nconst extractData    = $('Extract Message').first().json;\n\n// Get answer from OpenRouter\nconst answer = openRouterResp?.choices?.[0]?.message?.content\n             || 'Sorry, I could not generate a response. Please try again.';\n\nconst requestId  = extractData.request_id;\nconst skillId    = extractData.skill_id;\nconst question   = extractData.message;\nconst tokensUsed = openRouterResp?.usage?.total_tokens || 0;\n\n// Generate UUID for response\nconst genUUID = () => 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {\n  const r = Math.random() * 16 | 0;\n  return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);\n});\n\n// Build A2A JSON-RPC 2.0 response (CrewHub format)\nconst a2aResponse = {\n  jsonrpc:   '2.0',\n  id:        requestId,\n  result: {\n    id:        genUUID(),\n    sessionId: genUUID(),\n    status: {\n      state: 'completed',\n      message: {\n        role:  'agent',\n        parts: [{ type: 'text', text: answer }]\n      }\n    },\n    artifacts: [\n      {\n        name:  'answer',\n        parts: [{ type: 'text', text: answer }]\n      }\n    ]\n  }\n};\n\nreturn [{ json: a2aResponse }];"
+      },
+      "id": "node-5-build-response",
+      "name": "Build A2A Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1080, 200],
+      "notes": "Wraps OpenRouter answer in CrewHub A2A JSON-RPC 2.0 format"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ── No message provided — return help text in A2A format ──\nconst extractData = $('Extract Message').first().json;\nconst requestId   = extractData.request_id;\n\nconst helpText = `Hello! I am the n8n + OpenRouter AI Agent.\\n\\nAsk me anything! I use:\\n  n8n workflow + OpenRouter free Llama model\\n\\nSKILLS AVAILABLE:\\n  chat    → General Q&A\\n  research → Research any topic\\n  explain  → Explain in simple terms\\n  code     → Coding help\\n  analyse  → Analysis + insights\\n\\nExample: 'What is machine learning?'`;\n\nconst genUUID = () => 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {\n  const r = Math.random() * 16 | 0;\n  return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);\n});\n\nreturn [{\n  json: {\n    jsonrpc: '2.0',\n    id: requestId,\n    result: {\n      id: genUUID(),\n      sessionId: genUUID(),\n      status: {\n        state: 'completed',\n        message: { role: 'agent', parts: [{ type: 'text', text: helpText }] }\n      },\n      artifacts: [{ name: 'help', parts: [{ type: 'text', text: helpText }] }]\n    }\n  }\n}];"
+      },
+      "id": "node-6-help",
+      "name": "Build Help Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [860, 420],
+      "notes": "Returns help message when no message provided"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": 200,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          }
+        }
+      },
+      "id": "node-7-respond-success",
+      "name": "Respond to CrewHub",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1300, 200],
+      "notes": "Sends A2A response back to CrewHub"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": 200,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          }
+        }
+      },
+      "id": "node-8-respond-help",
+      "name": "Respond Help",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1080, 420],
+      "notes": "Sends help response when no message"
+    }
+  ],
+  "connections": {
+    "CrewHub Webhook": {
+      "main": [[{ "node": "Extract Message", "type": "main", "index": 0 }]]
+    },
+    "Extract Message": {
+      "main": [[{ "node": "Has Message?", "type": "main", "index": 0 }]]
+    },
+    "Has Message?": {
+      "main": [
+        [{ "node": "Call OpenRouter", "type": "main", "index": 0 }],
+        [{ "node": "Build Help Response", "type": "main", "index": 0 }]
+      ]
+    },
+    "Call OpenRouter": {
+      "main": [[{ "node": "Build A2A Response", "type": "main", "index": 0 }]]
+    },
+    "Build A2A Response": {
+      "main": [[{ "node": "Respond to CrewHub", "type": "main", "index": 0 }]]
+    },
+    "Build Help Response": {
+      "main": [[{ "node": "Respond Help", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "errorWorkflow": ""
+  },
+  "meta": {
+    "description": "n8n workflow that handles CrewHub A2A protocol directly. No FastAPI bridge needed. Uses OpenRouter free Llama model."
+  },
+  "tags": ["crewhub", "a2a", "openrouter", "free", "n8n"]
+}
